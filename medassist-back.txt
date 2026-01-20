@@ -1,0 +1,523 @@
+// src/server.js
+
+import express from 'express';
+import { Pool } from 'pg';
+import cors from 'cors';
+import http from 'http';
+import { Server } from 'socket.io';
+import swaggerUi from 'swagger-ui-express';
+import jwt from 'jsonwebtoken';
+
+// --- КОНФІГУРАЦІЯ ---
+const PORT = process.env.PORT || 5000;
+const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://postgres:password@localhost:5432/medassist';
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_jwt_secret_change_in_prod';
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, { cors: { origin: "*" } });
+
+// --- MIDDLEWARE ---
+app.use(cors());
+app.use(express.json());
+
+// Логування запитів
+app.use((req, res, next) => {
+    console.log(`[${new Date().toISOString()}] ${req.method} ${req.originalUrl}`);
+    next();
+});
+
+// Пул підключення до БД
+const pool = new Pool({ connectionString: DATABASE_URL });
+
+// --- AUTH MIDDLEWARE ---
+const authenticateToken = (req, res, next) => {
+    if (req.path.startsWith('/api-docs') || req.path === '/api/auth/login') {
+        return next();
+    }
+
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+
+    if (!token) return res.status(401).json({ error: 'Доступ заборонено: Токен відсутній' });
+
+    try {
+        const payload = jwt.verify(token, JWT_SECRET);
+        req.user = { id: payload.id, name: payload.name, role: payload.role };
+        next();
+    } catch (err) {
+        return res.status(403).json({ error: 'Доступ заборонено: Невірний або прострочений токен' });
+    }
+};
+
+app.use('/api', authenticateToken);
+
+// --- SWAGGER (ОНОВЛЕНИЙ ТА СТРУКТУРОВАНИЙ) ---
+const swaggerSpec = {
+  openapi: '3.0.0',
+  info: {
+    title: 'MedAssist Medical System API',
+    version: '2.0.0',
+    description: 'REST API для медичної системи MedAssist. Всі ендпоінти захищені JWT (крім логіну).',
+  },
+  servers: [{ url: `http://localhost:${PORT}` }],
+  tags: [
+    { name: 'Auth', description: 'Автентифікація користувачів' },
+    { name: 'Analytics', description: 'Статистика та звіти' },
+    { name: 'Patients', description: 'Керування картками пацієнтів та історією' },
+    { name: 'Appointments', description: 'Календар та запис на прийом' },
+    { name: 'Knowledge Base', description: 'Довідники хвороб та ліків' },
+    { name: 'Audit', description: 'Логи безпеки та моніторинг дій' }
+  ],
+  components: {
+    securitySchemes: {
+      bearerAuth: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' }
+    }
+  },
+  security: [{ bearerAuth: [] }],
+  paths: {
+    // --- AUTH ---
+    '/api/auth/login': {
+      post: {
+        tags: ['Auth'],
+        summary: 'Вхід у систему',
+        security: [], // Public route
+        requestBody: {
+          required: true,
+          content: { 'application/json': { schema: { type: 'object', properties: { username: { type: 'string' }, password: { type: 'string' } } } } }
+        },
+        responses: {
+          200: { description: 'Успішний вхід, повертає токен' },
+          401: { description: 'Невірні дані' }
+        }
+      }
+    },
+    '/api/auth/me': {
+      get: {
+        tags: ['Auth'],
+        summary: 'Отримати поточного користувача',
+        responses: { 200: { description: 'Дані користувача з токена' } }
+      }
+    },
+    // --- ANALYTICS ---
+    '/api/stats': {
+      get: {
+        tags: ['Analytics'],
+        summary: 'Загальна статистика клініки',
+        description: 'Повертає лічильники, тренди за 7 днів та топ діагнозів.',
+        responses: { 200: { description: 'Об\'єкт статистики' } }
+      }
+    },
+    // --- PATIENTS ---
+    '/api/patients': {
+      get: {
+        tags: ['Patients'],
+        summary: 'Список всіх пацієнтів',
+        responses: { 200: { description: 'Масив пацієнтів' } }
+      },
+      post: {
+        tags: ['Patients'],
+        summary: 'Створити нового пацієнта',
+        requestBody: {
+          content: { 'application/json': { schema: { type: 'object', required: ['fullName'], properties: { fullName: { type: 'string' }, phone: { type: 'string' }, dob: { type: 'string' }, gender: { type: 'string' } } } } }
+        },
+        responses: { 201: { description: 'Пацієнт створений' } }
+      }
+    },
+    '/api/patients/{id}/archive': {
+      put: {
+        tags: ['Patients'],
+        summary: 'Архівувати/Відновити пацієнта',
+        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'integer' } }],
+        responses: { 200: { description: 'Статус оновлено' } }
+      }
+    },
+    '/api/patients/{id}/history': {
+      post: {
+        tags: ['Patients'],
+        summary: 'Додати запис в історію хвороби',
+        parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'integer' } }],
+        requestBody: {
+            content: { 'application/json': { schema: { type: 'object', properties: { diagnosis: { type: 'string' }, treatment: { type: 'string' }, symptoms: { type: 'string' }, date: {type: 'string'} } } } }
+        },
+        responses: { 200: { description: 'Запис додано' } }
+      }
+    },
+    // --- APPOINTMENTS ---
+    '/api/appointments': {
+      get: {
+        tags: ['Appointments'],
+        summary: 'Отримати всі записи',
+        responses: { 200: { description: 'Масив візитів' } }
+      },
+      post: {
+        tags: ['Appointments'],
+        summary: 'Створити запис',
+        requestBody: {
+            content: { 'application/json': { schema: { type: 'object', required: ['patientId', 'date', 'time'], properties: { patientId: { type: 'integer' }, date: { type: 'string' }, time: { type: 'string' }, type: { type: 'string' } } } } }
+        },
+        responses: { 201: { description: 'Запис створено' }, 409: { description: 'Час вже зайнято' } }
+      }
+    },
+    '/api/appointments/{id}': {
+        put: {
+            tags: ['Appointments'],
+            summary: 'Оновити запис',
+            parameters: [{ in: 'path', name: 'id', required: true }],
+            requestBody: { content: { 'application/json': { schema: { type: 'object' } } } },
+            responses: { 200: { description: 'Оновлено' } }
+        },
+        delete: {
+            tags: ['Appointments'],
+            summary: 'Видалити запис',
+            parameters: [{ in: 'path', name: 'id', required: true }],
+            responses: { 200: { description: 'Видалено' } }
+        }
+    },
+    // --- KNOWLEDGE BASE ---
+    '/api/diseases': {
+        get: { tags: ['Knowledge Base'], summary: 'Довідник хвороб', responses: { 200: {} } },
+        post: { tags: ['Knowledge Base'], summary: 'Додати хворобу', responses: { 201: {} } }
+    },
+    '/api/diseases/{id}': {
+        delete: { tags: ['Knowledge Base'], summary: 'Видалити хворобу', parameters: [{ in: 'path', name: 'id', required: true }], responses: { 200: {} } }
+    },
+    '/api/medications': {
+        get: { tags: ['Knowledge Base'], summary: 'Довідник ліків', responses: { 200: {} } },
+        post: { tags: ['Knowledge Base'], summary: 'Додати ліки', responses: { 201: {} } }
+    },
+    '/api/medications/{id}': {
+        delete: { tags: ['Knowledge Base'], summary: 'Видалити ліки', parameters: [{ in: 'path', name: 'id', required: true }], responses: { 200: {} } }
+    },
+    // --- AUDIT ---
+    '/api/logs': {
+        get: { tags: ['Audit'], summary: 'Отримати логи аудиту', responses: { 200: {} } },
+        post: { tags: ['Audit'], summary: 'Записати лог (клієнтська подія)', responses: { 201: {} } }
+    }
+  }
+};
+
+app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+
+// --- ІНІЦІАЛІЗАЦІЯ БД ---
+const initDB = async () => {
+    const client = await pool.connect();
+    try {
+        console.log('🔄 Система: Ініціалізація схеми бази даних...');
+        await client.query('BEGIN');
+
+        // Таблиці
+        await client.query(`CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY, 
+            username VARCHAR(50) UNIQUE NOT NULL, 
+            password VARCHAR(100) NOT NULL, 
+            name VARCHAR(100), 
+            role VARCHAR(20) DEFAULT 'doctor'
+        )`);
+
+        await client.query(`CREATE TABLE IF NOT EXISTS patients (
+            id SERIAL PRIMARY KEY, 
+            full_name VARCHAR(150) NOT NULL, 
+            dob DATE, 
+            gender VARCHAR(20), 
+            phone VARCHAR(20), 
+            allergies TEXT[], 
+            chronic_conditions TEXT[], 
+            status VARCHAR(20) DEFAULT 'active',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )`);
+
+        await client.query(`CREATE TABLE IF NOT EXISTS medical_history (
+            id SERIAL PRIMARY KEY, 
+            patient_id INTEGER REFERENCES patients(id) ON DELETE CASCADE, 
+            date DATE NOT NULL, 
+            diagnosis VARCHAR(100), 
+            treatment TEXT, 
+            symptoms TEXT
+        )`);
+
+        await client.query(`CREATE TABLE IF NOT EXISTS appointments (
+            id SERIAL PRIMARY KEY, 
+            patient_id INTEGER REFERENCES patients(id) ON DELETE CASCADE, 
+            time VARCHAR(10) NOT NULL, 
+            date DATE NOT NULL, 
+            type VARCHAR(50) DEFAULT 'Первинний',
+            UNIQUE(date, time)
+        )`);
+
+        await client.query(`CREATE TABLE IF NOT EXISTS diseases (
+            id SERIAL PRIMARY KEY, 
+            name VARCHAR(100) NOT NULL, 
+            symptoms TEXT[], 
+            base_probability FLOAT
+        )`);
+
+        await client.query(`CREATE TABLE IF NOT EXISTS medications (
+            id SERIAL PRIMARY KEY, 
+            name VARCHAR(100) NOT NULL, 
+            type VARCHAR(100), 
+            contraindications TEXT[], 
+            incompatible_with TEXT[]
+        )`);
+
+        await client.query(`CREATE TABLE IF NOT EXISTS audit_logs (
+            id SERIAL PRIMARY KEY, 
+            user_name VARCHAR(100), 
+            action VARCHAR(100), 
+            resource VARCHAR(100), 
+            severity VARCHAR(20), 
+            ip VARCHAR(50), 
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP, 
+            details TEXT
+        )`);
+
+        // Сідінг (якщо користувачів немає)
+        const { rows } = await client.query('SELECT COUNT(*) FROM users');
+        if (parseInt(rows[0].count) === 0) {
+            console.log('🌱 Система: Заповнення початковими даними...');
+            await client.query("INSERT INTO users (username, password, name, role) VALUES ('doctor', 'doctor', 'Др. Хаус', 'doctor'), ('admin', 'admin', 'Адміністратор', 'admin')");
+            await client.query("INSERT INTO diseases (name, symptoms, base_probability) VALUES ('ГРВІ', ARRAY['кашель', 'нежить', 'температура'], 0.1), ('Гіпертонія', ARRAY['головний біль', 'шум у вухах'], 0.08), ('Алергія', ARRAY['висип', 'свербіж', 'набряк'], 0.05)");
+            await client.query("INSERT INTO medications (name, type, contraindications) VALUES ('Парацетамол', 'Жарознижуюче', ARRAY['Печінка']), ('Ібупрофен', 'Протизапальне', ARRAY['Виразка'])");
+            
+            // Тестовий пацієнт та історія для графіків
+            const pRes = await client.query("INSERT INTO patients (full_name, dob, gender, phone, status) VALUES ('Петренко Іван', '1980-05-12', 'Чоловік', '+380501112233', 'active') RETURNING id");
+            const pid = pRes.rows[0].id;
+            await client.query("INSERT INTO medical_history (patient_id, date, diagnosis, treatment, symptoms) VALUES ($1, NOW(), 'ГРВІ', 'Спокій, чай', 'Температура 38')", [pid]);
+            await client.query("INSERT INTO appointments (patient_id, date, time, type) VALUES ($1, NOW(), '10:00', 'Первинний')", [pid]);
+        }
+
+        await client.query('COMMIT');
+        console.log('✅ Система: База даних готова.');
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('❌ Система: Помилка ініціалізації БД:', err);
+    } finally {
+        client.release();
+    }
+};
+
+// --- ROUTES ---
+
+// 1. АВТОРИЗАЦІЯ
+app.post('/api/auth/login', async (req, res) => {
+    const { username, password } = req.body;
+    if(!username || !password) return res.status(400).json({ error: "Введіть логін та пароль" });
+
+    try {
+        const result = await pool.query('SELECT * FROM users WHERE username = $1 AND password = $2', [username, password]);
+        if (result.rows.length > 0) {
+            const user = result.rows[0];
+            const token = jwt.sign({ id: user.id, name: user.name, role: user.role }, JWT_SECRET, { expiresIn: '12h' });
+            
+            await pool.query('INSERT INTO audit_logs (user_name, action, resource, severity, ip) VALUES ($1, $2, $3, $4, $5)', 
+                [user.name, 'Login Success', 'Auth', 'success', req.ip]);
+            
+            res.json({ token, user: { id: user.id, name: user.name, role: user.role } });
+        } else {
+            await pool.query('INSERT INTO audit_logs (user_name, action, resource, severity, ip) VALUES ($1, $2, $3, $4, $5)', 
+                [username || 'Unknown', 'Login Failed', 'Auth', 'warning', req.ip]);
+            res.status(401).json({ error: 'Невірні дані' });
+        }
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.get('/api/auth/me', (req, res) => {
+    res.json({ user: req.user });
+});
+
+// 2. СТАТИСТИКА (РОЗШИРЕНА)
+app.get('/api/stats', async (req, res) => {
+    try {
+        const pCount = await pool.query('SELECT count(*) FROM patients');
+        const aCount = await pool.query('SELECT count(*) FROM appointments');
+        const dCount = await pool.query('SELECT count(*) FROM medical_history');
+        
+        // Розширений запит: тренди записів за останні 7 днів
+        const apptTrend = await pool.query(`
+            SELECT to_char(date, 'YYYY-MM-DD') as date, count(*) as count 
+            FROM appointments 
+            WHERE date >= NOW() - INTERVAL '7 days' 
+            GROUP BY date ORDER BY date
+        `);
+
+        // Розширений запит: топ 5 діагнозів
+        const diagStats = await pool.query(`
+            SELECT diagnosis as name, count(*) as count 
+            FROM medical_history 
+            WHERE diagnosis IS NOT NULL
+            GROUP BY diagnosis 
+            ORDER BY count DESC LIMIT 5
+        `);
+
+        res.json({
+            // Основні лічильники (сумісність з фронтендом)
+            patients: parseInt(pCount.rows[0].count),
+            appointments: parseInt(aCount.rows[0].count),
+            diagnoses: parseInt(dCount.rows[0].count),
+            
+            // Розширені дані для звітів
+            trends: apptTrend.rows,
+            topDiagnoses: diagStats.rows
+        });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 3. ПАЦІЄНТИ
+app.get('/api/patients', async (req, res) => {
+    try {
+        const query = `
+            SELECT p.id, p.full_name as "fullName", p.dob, p.gender, p.phone, p.allergies, p.chronic_conditions as "chronicConditions", p.status,
+            COALESCE(
+                json_agg(
+                    json_build_object('date', to_char(mh.date, 'YYYY-MM-DD'), 'diagnosis', mh.diagnosis, 'treatment', mh.treatment, 'symptoms', mh.symptoms)
+                ) FILTER (WHERE mh.id IS NOT NULL), '[]'
+            ) as history
+            FROM patients p
+            LEFT JOIN medical_history mh ON p.id = mh.patient_id
+            GROUP BY p.id ORDER BY p.id DESC;
+        `;
+        const result = await pool.query(query);
+        res.json({ data: result.rows });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/patients', async (req, res) => {
+    const { fullName, dob, gender, phone, allergies, chronicConditions } = req.body;
+    if (!fullName) return res.status(400).json({ error: "Ім'я обов'язкове" });
+
+    try {
+        const result = await pool.query(
+            'INSERT INTO patients (full_name, dob, gender, phone, allergies, chronic_conditions) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
+            [fullName, dob, gender, phone, allergies || [], chronicConditions || []]
+        );
+        res.status(201).json(result.rows[0]);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/patients/:id/archive', async (req, res) => {
+    try {
+        const current = await pool.query('SELECT status FROM patients WHERE id=$1', [req.params.id]);
+        if(current.rows.length === 0) return res.status(404).json({error: "Не знайдено"});
+        
+        const newStatus = current.rows[0].status === 'active' ? 'archived' : 'active';
+        await pool.query('UPDATE patients SET status=$1 WHERE id=$2', [newStatus, req.params.id]);
+        res.json({ status: newStatus });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/patients/:id/history', async (req, res) => {
+    const { date, diagnosis, treatment, symptoms } = req.body;
+    try {
+        await pool.query('INSERT INTO medical_history (patient_id, date, diagnosis, treatment, symptoms) VALUES ($1, $2, $3, $4, $5)',
+            [req.params.id, date, diagnosis, treatment, symptoms]);
+        res.json({ message: "Збережено" });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 4. ЗАПИСИ (APPOINTMENTS)
+app.get('/api/appointments', async (req, res) => {
+    try {
+        const result = await pool.query('SELECT id, patient_id as "patientId", time, to_char(date, \'YYYY-MM-DD\') as date, type FROM appointments');
+        res.json(result.rows);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.post('/api/appointments', async (req, res) => {
+    const { patientId, time, date, type } = req.body;
+    try {
+        // Перевірка конфлікту
+        const conflict = await pool.query('SELECT id FROM appointments WHERE date = $1 AND time = $2', [date, time]);
+        if (conflict.rows.length > 0) return res.status(409).json({ error: "Цей час вже зайнято" });
+
+        const result = await pool.query(
+            'INSERT INTO appointments (patient_id, time, date, type) VALUES ($1, $2, $3, $4) RETURNING *',
+            [patientId, time, date, type]
+        );
+        const newAppt = result.rows[0];
+        io.emit('new_appointment', newAppt);
+        res.status(201).json(newAppt);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.put('/api/appointments/:id', async (req, res) => {
+    const { id } = req.params;
+    const { time, date, type, patientId } = req.body;
+    try {
+        // Перевірка конфлікту (ігноруючи поточний запис)
+        const conflict = await pool.query('SELECT id FROM appointments WHERE date = $1 AND time = $2 AND id != $3', [date, time, id]);
+        if (conflict.rows.length > 0) return res.status(409).json({ error: "Цей час вже зайнято іншим пацієнтом" });
+
+        const result = await pool.query(
+            'UPDATE appointments SET time=$1, date=$2, type=$3, patient_id=$4 WHERE id=$5 RETURNING *',
+            [time, date, type, patientId, id]
+        );
+        
+        if (result.rows.length === 0) return res.status(404).json({error: "Не знайдено"});
+        io.emit('update_appointment', result.rows[0]);
+        res.json(result.rows[0]);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+app.delete('/api/appointments/:id', async (req, res) => {
+    try {
+        await pool.query('DELETE FROM appointments WHERE id = $1', [req.params.id]);
+        io.emit('delete_appointment', req.params.id);
+        res.json({ message: "Видалено" });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// 5. БАЗА ЗНАНЬ
+app.get('/api/diseases', async (req, res) => {
+    const r = await pool.query('SELECT id, name, symptoms, base_probability as "baseProbability" FROM diseases');
+    res.json(r.rows);
+});
+app.post('/api/diseases', async (req, res) => {
+    const { name, symptoms, baseProbability } = req.body;
+    try {
+        const r = await pool.query('INSERT INTO diseases (name, symptoms, base_probability) VALUES ($1, $2, $3) RETURNING *', [name, symptoms, baseProbability]);
+        res.status(201).json(r.rows[0]);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/diseases/:id', async (req, res) => {
+    await pool.query('DELETE FROM diseases WHERE id=$1', [req.params.id]);
+    res.json({message: "Deleted"});
+});
+
+app.get('/api/medications', async (req, res) => {
+    const r = await pool.query('SELECT id, name, type, contraindications, incompatible_with as "incompatibleWith" FROM medications');
+    res.json(r.rows);
+});
+app.post('/api/medications', async (req, res) => {
+    const { name, type, contraindications, incompatibleWith } = req.body;
+    try {
+        const r = await pool.query('INSERT INTO medications (name, type, contraindications, incompatible_with) VALUES ($1, $2, $3, $4) RETURNING *', [name, type, contraindications, incompatibleWith]);
+        res.status(201).json(r.rows[0]);
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/medications/:id', async (req, res) => {
+    await pool.query('DELETE FROM medications WHERE id=$1', [req.params.id]);
+    res.json({message: "Deleted"});
+});
+
+// 6. ЛОГИ
+app.get('/api/logs', async (req, res) => {
+    const r = await pool.query('SELECT id, user_name as "user", action, resource, severity, ip, timestamp, details FROM audit_logs ORDER BY timestamp DESC LIMIT 200');
+    res.json(r.rows);
+});
+
+app.post('/api/logs', async (req, res) => {
+    const { user, action, resource, severity, details } = req.body;
+    try {
+        await pool.query('INSERT INTO audit_logs (user_name, action, resource, severity, ip, details) VALUES ($1, $2, $3, $4, $5, $6)',
+            [user, action, resource, severity, req.ip, details]);
+        res.status(201).json({ message: "Logged" });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ЗАПУСК
+initDB().then(() => {
+    server.listen(PORT, () => {
+        console.log(`🚀 MedAssist API працює на порту ${PORT}`);
+        console.log(`📄 Swagger: http://localhost:${PORT}/api-docs`);
+    });
+});
